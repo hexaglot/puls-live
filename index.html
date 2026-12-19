@@ -72,12 +72,14 @@ const WINDOW_MS = 5 * 60 * 1000;
 function log(msg) { const l = $('log'); l.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + l.textContent; }
 function setStatus(msg, ok=false) { $('status').textContent = msg; $('status').classList.toggle('ok', ok); }
 
-if (!navigator.bluetooth) {
+function bt() { return navigator.bluetooth || window.bluetooth || null; }
+function noBT() {
   const w = $('warn'); w.style.display = 'block';
-  w.innerHTML = 'Dieser Browser unterstützt kein Web-Bluetooth. Bitte <b>Chrome</b> (Android, Windows, Mac, Linux) oder <b>Edge</b> verwenden. ' +
-                'Auf dem iPhone geht es mit der kostenlosen App <b>„Bluefy“</b>.';
-  $('connect').disabled = $('explore').disabled = true;
+  w.innerHTML = 'Dieser Browser stellt kein Web-Bluetooth bereit. Auf dem iPhone bitte die App <b>„Bluefy“</b> verwenden, ' +
+                'sonst Chrome oder Edge. In Bluefy: iPhone-Einstellungen → Bluefy → Bluetooth an, dann Seite neu laden.';
 }
+// Manche Browser (z. B. Bluefy) stellen Bluetooth erst kurz nach dem Laden bereit – daher später prüfen, Knöpfe nie sperren.
+setTimeout(() => { if (!bt()) noBT(); log('Browser: ' + navigator.userAgent + ' | Bluetooth: ' + (bt() ? 'ja' : 'nein')); }, 1500);
 
 // --- Standard Heart Rate Measurement (0x2A37) auswerten ---
 function parseHR(dv) {
@@ -132,7 +134,8 @@ async function connect() {
   try {
     manualDisconnect = false;
     setStatus('Suche Armband …');
-    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [HR_SERVICE] }] });
+    if (!bt()) { noBT(); setStatus('Kein Bluetooth im Browser'); return; }
+    device = await bt().requestDevice({ filters: [{ services: [HR_SERVICE] }] });
     device.addEventListener('gattserverdisconnected', onDisconnected);
     await startHR();
   } catch (err) {
@@ -178,7 +181,8 @@ const COMMON = ['heart_rate','battery_service','device_information','generic_acc
   '6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
 $('explore').onclick = async () => {
   try {
-    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: COMMON });
+    if (!bt()) { noBT(); return; }
+    const dev = await bt().requestDevice({ acceptAllDevices: true, optionalServices: COMMON });
     log('Gerät: ' + dev.name + ' (' + dev.id + ')');
     const server = await dev.gatt.connect();
     const services = await server.getPrimaryServices();
