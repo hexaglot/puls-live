@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111418">
+<title>Puls live</title>
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+  :root { --bg:#111418; --card:#1b2027; --fg:#e8ecf1; --muted:#8a94a3; --accent:#ff4d5e; --ok:#3ecf8e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg);
+         min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:24px 16px; }
+  h1 { font-size:1.1rem; font-weight:600; color:var(--muted); margin:0 0 16px; letter-spacing:.04em; }
+  .card { background:var(--card); border-radius:20px; padding:24px; width:100%; max-width:440px; margin-bottom:16px; }
+  .bpm-wrap { text-align:center; }
+  .heart { font-size:2.4rem; color:var(--accent); display:inline-block; }
+  .heart.beat { animation:beat .35s ease-out; }
+  @keyframes beat { 0%{transform:scale(1)} 30%{transform:scale(1.3)} 100%{transform:scale(1)} }
+  .bpm { font-size:6rem; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
+  .unit { color:var(--muted); font-size:1rem; }
+  .status { margin-top:12px; color:var(--muted); font-size:.9rem; min-height:1.2em; }
+  .status.ok { color:var(--ok); }
+  .stats { display:flex; justify-content:space-between; margin-top:16px; text-align:center; }
+  .stats div { flex:1; } .stats b { display:block; font-size:1.4rem; font-variant-numeric:tabular-nums; }
+  .stats span { color:var(--muted); font-size:.8rem; }
+  canvas { width:100%; height:120px; display:block; }
+  button { width:100%; max-width:440px; padding:16px; font-size:1.05rem; font-weight:600; border:0; border-radius:14px;
+           background:var(--accent); color:#fff; cursor:pointer; margin-bottom:10px; }
+  button.secondary { background:#2a313b; color:var(--fg); }
+  button:disabled { opacity:.5; }
+  details { width:100%; max-width:440px; color:var(--muted); font-size:.85rem; }
+  pre { white-space:pre-wrap; word-break:break-all; background:#0b0d10; padding:12px; border-radius:10px; max-height:300px; overflow:auto; }
+  .warn { background:#3a2a12; color:#ffcf7a; padding:12px 16px; border-radius:12px; max-width:440px; font-size:.9rem; margin-bottom:16px; display:none; }
+</style>
+</head>
+<body>
+<h1>PULS LIVE</h1>
+<div class="warn" id="warn"></div>
+
+<div class="card bpm-wrap">
+  <div class="heart" id="heart">♥</div>
+  <div class="bpm" id="bpm">--</div>
+  <div class="unit">Schläge pro Minute</div>
+  <div class="status" id="status">Nicht verbunden</div>
+  <div class="stats">
+    <div><b id="min">--</b><span>Min</span></div>
+    <div><b id="avg">--</b><span>Ø</span></div>
+    <div><b id="max">--</b><span>Max</span></div>
+    <div><b id="hrv">--</b><span>RR ms</span></div>
+  </div>
+</div>
+
+<div class="card"><canvas id="chart"></canvas></div>
+
+<button id="connect">Armband verbinden</button>
+<button id="explore" class="secondary">Diagnose: alle Bluetooth-Dienste anzeigen</button>
+<button id="disconnect" class="secondary" style="display:none">Trennen</button>
+
+<details>
+  <summary>Protokoll / Diagnose</summary>
+  <pre id="log"></pre>
+</details>
+
+<script>
+const $ = id => document.getElementById(id);
+const HR_SERVICE = 'heart_rate', HR_MEAS = 'heart_rate_measurement';
+let device = null, manualDisconnect = false;
+const history = []; // {t, bpm}
+const WINDOW_MS = 5 * 60 * 1000;
+
+function log(msg) { const l = $('log'); l.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + l.textContent; }
+function setStatus(msg, ok=false) { $('status').textContent = msg; $('status').classList.toggle('ok', ok); }
+
+if (!navigator.bluetooth) {
+  const w = $('warn'); w.style.display = 'block';
+  w.innerHTML = 'Dieser Browser unterstützt kein Web-Bluetooth. Bitte <b>Chrome</b> (Android, Windows, Mac, Linux) oder <b>Edge</b> verwenden. ' +
+                'Auf dem iPhone geht es mit der kostenlosen App <b>„Bluefy“</b>.';
+  $('connect').disabled = $('explore').disabled = true;
+}
+
+// --- Standard Heart Rate Measurement (0x2A37) auswerten ---
+function parseHR(dv) {
+  const flags = dv.getUint8(0);
+  let i = 1;
+  const bpm = (flags & 0x01) ? dv.getUint16(i, true) : dv.getUint8(i);
+  i += (flags & 0x01) ? 2 : 1;
+  const contact = (flags & 0x06) === 0x06 ? true : (flags & 0x06) === 0x04 ? false : null;
+  if (flags & 0x08) i += 2;                 // Energy expended
+  const rr = [];
+  if (flags & 0x10) for (; i + 1 < dv.byteLength; i += 2) rr.push(Math.round(dv.getUint16(i, true) / 1024 * 1000));
+  return { bpm, contact, rr };
+}
+
+function onHR(e) {
+  const { bpm, contact, rr } = parseHR(e.target.value);
+  if (contact === false) { setStatus('Kein Hautkontakt – Band enger tragen'); }
+  else setStatus('Live verbunden mit ' + (device?.name || 'Gerät'), true);
+  if (!bpm) return;
+  $('bpm').textContent = bpm;
+  if (rr.length) $('hrv').textContent = rr[rr.length - 1];
+  const h = $('heart'); h.classList.remove('beat'); void h.offsetWidth; h.classList.add('beat');
+  const now = Date.now();
+  history.push({ t: now, bpm });
+  while (history.length && now - history[0].t > WINDOW_MS) history.shift();
+  const v = history.map(p => p.bpm);
+  $('min').textContent = Math.min(...v);
+  $('max').textContent = Math.max(...v);
+  $('avg').textContent = Math.round(v.reduce((a, b) => a + b, 0) / v.length);
+  draw();
+}
+
+// --- Verlaufskurve (letzte 5 Minuten) ---
+function draw() {
+  const c = $('chart'), dpr = devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  if (history.length < 2) return;
+  const v = history.map(p => p.bpm);
+  const lo = Math.min(...v) - 5, hi = Math.max(...v) + 5, now = Date.now();
+  const x = t => w - (now - t) / WINDOW_MS * w, y = b => h - (b - lo) / (hi - lo) * h;
+  g.strokeStyle = '#ff4d5e'; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath();
+  history.forEach((p, k) => k ? g.lineTo(x(p.t), y(p.bpm)) : g.moveTo(x(p.t), y(p.bpm)));
+  g.stroke();
+  g.fillStyle = '#8a94a3'; g.font = '11px system-ui';
+  g.fillText(Math.round(hi - 5), 4, 12); g.fillText(Math.round(lo + 5), 4, h - 4); g.fillText('letzte 5 Min', w - 70, h - 4);
+}
+
+// --- Verbinden ---
+async function connect() {
+  try {
+    manualDisconnect = false;
+    setStatus('Suche Armband …');
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [HR_SERVICE] }] });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    await startHR();
+  } catch (err) {
+    log('Fehler: ' + err.message);
+    if (err.name === 'NotFoundError')
+      setStatus('Kein Gerät mit Standard-Pulsdienst gefunden. Siehe Tipps unten oder „Diagnose“ ausprobieren.');
+    else setStatus('Fehler: ' + err.message);
+  }
+}
+
+async function startHR() {
+  setStatus('Verbinde mit ' + (device.name || 'Gerät') + ' …');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(HR_SERVICE);
+  const ch = await svc.getCharacteristic(HR_MEAS);
+  ch.addEventListener('characteristicvaluechanged', onHR);
+  await ch.startNotifications();
+  log('Pulsdaten abonniert von ' + device.name);
+  setStatus('Verbunden – warte auf ersten Messwert …', true);
+  $('disconnect').style.display = 'block';
+  requestWakeLock();
+}
+
+async function onDisconnected() {
+  $('bpm').textContent = '--';
+  if (manualDisconnect) { setStatus('Getrennt'); $('disconnect').style.display = 'none'; return; }
+  setStatus('Verbindung verloren – verbinde neu …');
+  log('Verbindung verloren, versuche Neuverbindung');
+  for (let n = 0; n < 5 && !manualDisconnect; n++) {
+    await new Promise(r => setTimeout(r, 2000 * (n + 1)));
+    try { await startHR(); return; } catch (e) { log('Neuverbindung fehlgeschlagen: ' + e.message); }
+  }
+  setStatus('Neuverbindung fehlgeschlagen – bitte erneut verbinden');
+}
+
+$('connect').onclick = connect;
+$('disconnect').onclick = () => { manualDisconnect = true; device?.gatt?.disconnect(); };
+
+// --- Diagnose: alle Dienste/Merkmale des Bands auflisten und Rohdaten mitlesen ---
+const COMMON = ['heart_rate','battery_service','device_information','generic_access','generic_attribute',
+  'health_thermometer','pulse_oximeter','body_composition','weight_scale','user_data','running_speed_and_cadence',
+  0xfee0, 0xfee1, 0xfe95, 0xfff0, 0xffe0, 0xffd0, 0xfe59, 0x1814, 0x1816, 0x181d, 0x1822,
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
+$('explore').onclick = async () => {
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: COMMON });
+    log('Gerät: ' + dev.name + ' (' + dev.id + ')');
+    const server = await dev.gatt.connect();
+    const services = await server.getPrimaryServices();
+    for (const s of services) {
+      log('Dienst ' + s.uuid);
+      for (const c of await s.getCharacteristics().catch(() => [])) {
+        const p = Object.entries(c.properties).filter(([, v]) => v).map(([k]) => k).join(',');
+        log('   Merkmal ' + c.uuid + ' [' + p + ']');
+        if (c.properties.notify || c.properties.indicate) {
+          c.addEventListener('characteristicvaluechanged', e => {
+            const b = new Uint8Array(e.target.value.buffer);
+            log('↳ ' + c.uuid.slice(4, 8) + ': ' + [...b].map(x => x.toString(16).padStart(2, '0')).join(' '));
+          });
+          c.startNotifications().catch(err => log('   (Abo nicht möglich: ' + err.message + ')'));
+        }
+      }
+    }
+    if (services.some(s => s.uuid.startsWith('0000180d'))) log('✔ Standard-Pulsdienst vorhanden → „Armband verbinden“ verwenden.');
+    else log('✘ Kein Standard-Pulsdienst gefunden.');
+    document.querySelector('details').open = true;
+  } catch (err) { log('Diagnose-Fehler: ' + err.message); }
+};
+
+// Bildschirm wach halten, solange verbunden
+let wakeLock = null;
+async function requestWakeLock() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && device?.gatt?.connected) requestWakeLock(); });
+addEventListener('resize', draw);
+</script>
+</body>
+</html>
